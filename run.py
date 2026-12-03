@@ -157,6 +157,10 @@ def main():
             except Exception as e:
                 print(f"[fail] backfill: {e}", file=sys.stderr)
                 traceback.print_exc()
+        n = mk.refit_single_market_history(con)   # one-time; no-op once every row is refit
+        if n:
+            con.commit()
+            print(f"[ok]   refit {n} single-market US rows with r=0")
         run_collectors(con)
     out = export(con)
     c = out["current"]

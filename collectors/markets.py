@@ -191,8 +191,11 @@ def us_model_prices(q, r, quotes, need):
 
 
 def fit_us(quotes, prices, need, r_hint=None):
-    """Least-squares fit of (q, r). With a single quote r is not identified, so r_hint is used."""
-    rs = [r_hint] if (len(quotes) < 2 and r_hint is not None) else range(0, need)
+    """Least-squares fit of (q, r). With a single quote r is not identified by prices. Carrying r forward
+    from earlier fits inflated the hazard badly (r pinned near 13 -> 87% on 3 Dec 2026), so a single quote
+    assumes r=0: the quiet count starts now (decided 3 Dec 2026). r_hint is kept for the multi-quote case
+    only as documentation; the full search over r is used there."""
+    rs = [0] if len(quotes) < 2 else range(0, need)
     best = None
     for r in rs:
         lo, hi = 1e-4, 0.6
@@ -223,8 +226,11 @@ def us_estimate(markets, at, prices_at, r_hint=None):
     fitted = us_model_prices(q, r, quotes, US["quiet_days"])
     return {
         "q_daily": round(q, 5), "quiet_days_so_far": r,
-        "est_last_strike": to_iso(at - timedelta(days=r)) if r < US["quiet_days"] else None,
+        "est_last_strike": (to_iso(at - timedelta(days=r)) if len(prices) > 1 and r < US["quiet_days"]
+                            else None),   # one market: r is assumed, not estimated
         "rmse": round(math.sqrt(sse / len(prices)), 4),
+        "n_markets": len(prices),   # 1 = r not identified by prices; r=0 is assumed
+        "r_rule": "single_market_r0" if len(prices) == 1 else "fitted",
         "p_7d": 1 - (1 - q) ** HORIZON_DAYS,
         "markets": [{"market_id": m["id"], "question": m["question"], "end": m["endDate"],
                      "yes_price": p, "fitted": round(fp, 4)} for m, p, fp in zip(use, prices, fitted)],
@@ -264,6 +270,18 @@ def collect_il(con):
     _run_values["il"] = p_7d
 
 
+def _r_hint(at, last_strike):
+    """Quiet days so far, carried forward from the previous fit (used when one market can't identify r).
+    If the carried-forward run would already have reached `quiet_days` while the market still has not
+    resolved Yes, the "quiet since" assumption is contradicted by the market itself: something reset the
+    run, so restart the count at 0. (Clamping to quiet_days-1 instead pinned r at 13, where any No price
+    can only be explained by a huge daily hazard: 87% instead of ~49% on 3 Dec 2026.)"""
+    if last_strike is None:
+        return None
+    days = int((at - last_strike).total_seconds() // 86400)
+    return days if days < US["quiet_days"] else 0
+
+
 def collect_us(con):
     fetched = now_iso()
     now = parse_iso(fetched)
@@ -271,9 +289,7 @@ def collect_us(con):
     if not markets:
         raise RuntimeError(f"no open '{US['title_prefix']}' market")
     prev = _last_raw(con, SOURCE_US)
-    r_hint = None
-    if prev.get("est_last_strike"):
-        r_hint = min(int((now - parse_iso(prev["est_last_strike"])).total_seconds() // 86400), US["quiet_days"] - 1)
+    r_hint = _r_hint(now, parse_iso(prev["est_last_strike"]) if prev.get("est_last_strike") else None)
     est = us_estimate(markets, now, {m["id"]: _yes(m) for m in markets}, r_hint)
     by_id = {m["id"]: m for m in markets}
     for x in est["markets"]:
@@ -357,9 +373,7 @@ def backfill(con, days: int = BACKFILL_DAYS) -> dict:
             if _start(um) <= t < _end(um) and (p := _price_at(hist[um["id"]], ts)) is not None:
                 prices[um["id"]] = p
         if prices:
-            r_hint = None
-            if last_strike is not None:
-                r_hint = min(int((t - last_strike).total_seconds() // 86400), US["quiet_days"] - 1)
+            r_hint = _r_hint(t, last_strike)
             est = us_estimate(us_all, t, prices, r_hint)
             if est:
                 p_us = est["p_7d"]
@@ -384,3 +398,51 @@ def backfill(con, days: int = BACKFILL_DAYS) -> dict:
 
 COLLECTORS = [(SOURCE_IL, collect_il), (SOURCE_US, collect_us), (SOURCE_COMBINED, write_forecast),
               (SOURCE_KALSHI, collect_kalshi)]
+
+
+def refit_single_market_history(con) -> int:
+    """One-time fix (3 Dec 2026): recompute stored US rows that rested on one market with the r=0 rule,
+    and the combined rows at the same timestamps. Idempotent: rows already marked r_rule are skipped."""
+    n = 0
+    rows = con.execute("SELECT observed_at, raw_json FROM observations WHERE source=? AND ok=1 AND value IS NOT NULL",
+                       (SOURCE_US,)).fetchall()
+    for row in rows:
+        raw = json.loads(row["raw_json"])
+        ms = raw.get("markets") or []
+        if len(ms) != 1 or raw.get("r_rule") == "single_market_r0":
+            continue
+        at = parse_iso(row["observed_at"])
+        days = (parse_iso(ms[0]["end"]) - at).total_seconds() / 86400
+        _, q, _ = fit_us([(days, 0.0)], [ms[0]["yes_price"]], US["quiet_days"])
+        p_us = 1 - (1 - q) ** HORIZON_DAYS
+        raw.update(q_daily=round(q, 5), quiet_days_so_far=0, est_last_strike=None, n_markets=1,
+                   p_7d=round(p_us, 5), r_rule="single_market_r0")
+        ms[0]["fitted"] = round(us_model_prices(q, 0, [(days, 0.0)], US["quiet_days"])[0], 4)
+        con.execute("UPDATE observations SET value=?, raw_json=? WHERE source=? AND observed_at=?",
+                    (p_us, json.dumps(raw), SOURCE_US, row["observed_at"]))
+        n += 1
+    if not n:
+        return 0
+    # Combined rows are stamped a few seconds after their US row in live runs (same timestamp in backfill):
+    # take the US row at or just before each combined row.
+    for c in con.execute("SELECT observed_at, raw_json FROM observations WHERE source=? AND ok=1 AND value IS NOT NULL",
+                         (SOURCE_COMBINED,)).fetchall():
+        u = con.execute("SELECT observed_at, value, raw_json FROM observations WHERE source=? AND ok=1 AND value IS NOT"
+                        " NULL AND observed_at<=? ORDER BY observed_at DESC LIMIT 1",
+                        (SOURCE_US, c["observed_at"])).fetchone()
+        if not u or "single_market_r0" not in u["raw_json"]:
+            continue
+        if parse_iso(c["observed_at"]) - parse_iso(u["observed_at"]) > timedelta(minutes=10):
+            continue
+        craw = json.loads(c["raw_json"])
+        if craw.get("p_il") is None:
+            continue
+        craw["p_us"] = u["value"]
+        p = combine(craw["p_il"], u["value"])
+        craw["p_7d"] = round(p, 5)
+        con.execute("UPDATE observations SET value=?, raw_json=? WHERE source=? AND observed_at=?",
+                    (p, json.dumps(craw), SOURCE_COMBINED, c["observed_at"]))
+        con.execute("UPDATE forecasts SET p_market=?, p_model=?, adjustments_json=? WHERE ts=?",
+                    (p, p, json.dumps({"p_il": craw["p_il"], "p_us": u["value"]}), c["observed_at"]))
+    return n
+

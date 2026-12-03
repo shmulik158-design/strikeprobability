@@ -124,7 +124,8 @@ function render(d) {
   const usCell = us ? [
     cell(`<span class="dot" style="background:var(--us)"></span>ארה"ב → איראן · 7 ימים`, `<span class="pc">${pct(us.p_7d)}</span>`),
     cell("קצב תקיפה יומי (מותאם)", `${pct(us.q_daily)} · שגיאת התאמה ${pct(us.rmse)}`),
-    cell("תקיפה אחרונה (הערכה)", us.est_last_strike ? `${new Date(us.est_last_strike).toLocaleDateString("he-IL")} (${us.quiet_days_so_far} ימי שקט)` : "—"),
+    cell("תקיפה אחרונה (הערכה)", us.est_last_strike ? `${new Date(us.est_last_strike).toLocaleDateString("he-IL")} (${us.quiet_days_so_far} ימי שקט)`
+      : us.n_markets === 1 ? "לא ניתן לזהות משוק אחד; מניחים שהשקט מתחיל עכשיו" : "—"),
     cell("שווקים", us.markets.map(m =>
       `<span dir="ltr">${esc(m.question.replace("US x Iran Effective Ceasefire by ", "by "))} ${m.yes_price}</span>`).join("<br>") +
       `<br><a href="${esc(us.url)}" target="_blank" rel="noopener">לשוק</a>`),
