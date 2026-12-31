@@ -13,7 +13,11 @@ from datetime import timedelta
 from db import now_iso, parse_iso, to_iso
 from events import statements
 
-WEIGHTS = {"statements": 0.10, "events": 0.10, "aircraft": 0.10, "ovx": 0.05, "coverage": 0.05}
+# Effect of one standard deviation, in logits. Checked with model/weights.py on December 2026 data: every signal
+# is weak and uncertain, so weights sit near the "suggested" value there. Not yet testable: aircraft (no history),
+# advisories (no escalation happened). For scale: the market itself moves about 0.33 logits a day.
+WEIGHTS = {"statements": 0.10, "events": 0.03, "aircraft": 0.08, "ovx": 0.04, "coverage": 0.05}
+NEWS, NEWS_CLIP = ("statements", "events", "coverage"), 0.25   # all three read the same news: one shared cap
 ADVISORY_WEIGHT = 0.20             # an escalated travel warning in the last 48h (yes/no, not a z-score)
 CLIP, Z_CLIP = 0.5, 2.0
 BASELINE_DAYS, MIN_BASELINE_DAYS = 30, 10
@@ -30,14 +34,14 @@ sigmoid = lambda x: 1 / (1 + math.exp(-x))
 class Signals:
     """All signal history in memory, so past times can be evaluated without looking ahead."""
 
-    def __init__(self, con):
+    def __init__(self, con, regimes=True):
         self.con = con
         self.obs = {}
         for s in list(WEIGHTS) + ["advisory_us", "advisory_uk"]:
             if s != "statements":
                 self.obs[s] = [(r[0], r[1]) for r in con.execute(
                     "SELECT observed_at, value FROM observations WHERE source=? AND ok=1 AND value IS NOT NULL"
-                    " AND observed_at>=? ORDER BY observed_at", (s, REGIME_START.get(s, "")))]
+                    " AND observed_at>=? ORDER BY observed_at", (s, REGIME_START.get(s, "") if regimes else ""))]
         con.execute(statements.TABLE)
         self.pending = con.execute("SELECT COUNT(*) FROM statements WHERE done=0").fetchone()[0]
         self.first_statement = con.execute("SELECT MIN(published_at) FROM statements WHERE speaker IS NOT NULL").fetchone()[0]
@@ -68,19 +72,30 @@ class Signals:
         now = pts[-1][1] if age <= timedelta(hours=MAX_AGE_H.get(source, 3)) else None
         return now, [v for _, v in pts], (at - parse_iso(pts[0][0])).total_seconds() / 86400
 
+    def zscore(self, s, t):
+        """(z, value, baseline mean) or (None, reason, None)"""
+        now, base, days = self._history(s, t)
+        if now is None:
+            return None, "missing", None
+        if days < MIN_BASELINE_DAYS or len(base) < 8:
+            return None, f"{max(MIN_BASELINE_DAYS - days, 0):.0f} more days of baseline", None
+        mean = sum(base) / len(base)
+        sd = math.sqrt(sum((v - mean) ** 2 for v in base) / (len(base) - 1))
+        return (0.0 if sd < 1e-9 else max(min((now - mean) / sd, Z_CLIP), -Z_CLIP)), now, mean
+
     def adjustment(self, t) -> dict:
         parts, waiting = {}, {}
         for s, w in WEIGHTS.items():
-            now, base, days = self._history(s, t)
-            if now is None:
-                waiting[s] = "missing"
-            elif days < MIN_BASELINE_DAYS or len(base) < 8:
-                waiting[s] = f"{max(MIN_BASELINE_DAYS - days, 0):.0f} more days of baseline"
+            z, now, mean = self.zscore(s, t)
+            if z is None:
+                waiting[s] = now
             else:
-                mean = sum(base) / len(base)
-                sd = math.sqrt(sum((v - mean) ** 2 for v in base) / (len(base) - 1))
-                z = 0.0 if sd < 1e-9 else max(min((now - mean) / sd, Z_CLIP), -Z_CLIP)
                 parts[s] = {"value": now, "mean": round(mean, 3), "z": round(z, 2), "logit": round(w * z, 3)}
+        news = sum(parts[s]["logit"] for s in NEWS if s in parts)
+        if abs(news) > NEWS_CLIP:
+            for s in NEWS:
+                if s in parts:
+                    parts[s]["logit"] = round(parts[s]["logit"] * NEWS_CLIP / abs(news), 3)
         esc = [v for s in ("advisory_us", "advisory_uk") for _, v in [x for x in self.obs[s] if x[0] <= t][-1:]]
         if any(v > 0 for v in esc):
             parts["advisories"] = {"value": max(esc), "logit": ADVISORY_WEIGHT}
@@ -126,6 +141,11 @@ def run(con, p_market) -> dict:
     if sig.pending > 50:         # the statement backlog is still being classified: scores are not meaningful yet
         sc["active"] = False
     adj["score"] = sc
+    # What each weight can do at most, in probability points around the current level: for judging the weights.
+    p = p_market if p_market is not None else 0.35
+    effect = lambda x: round((sigmoid(logit(p) + x) - sigmoid(logit(p) - x)) / 2, 4)
+    adj["max_effect"] = {**{s: effect(w * Z_CLIP) for s, w in WEIGHTS.items()}, "advisories": effect(ADVISORY_WEIGHT)}
+    adj["max_total"], adj["effect_at"] = effect(CLIP), p
     if p_market is not None:
         adj["p_market"] = p_market
         adj["p_adjusted"] = round(sigmoid(logit(p_market) + adj["logit"]), 5)

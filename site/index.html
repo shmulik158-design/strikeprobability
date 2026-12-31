@@ -209,6 +209,9 @@ function modelCard(d) {
     (m.p_adjusted != null ? row("שוק לבדו ← עם האותות", `${pct(m.p_market)} ← ${pct(m.p_adjusted)}`) : "") +
     Object.entries(m.parts || {}).map(([k, p]) => row(names[k] || k, dirn(p.logit) + (p.z != null ? ` · <span dir="ltr">z=${p.z}</span>` : ""))).join("") +
     Object.entries(m.waiting || {}).map(([k, w]) => row(names[k] || k, w === "missing" ? "חסר" : `אוסף נתוני בסיס (עוד ${parseInt(w)} ימים)`)).join("") +
+    (m.max_effect ? `<p class="note" style="margin-top:14px"><b>כמה כל אות יכול להזיז לכל היותר</b>, כשהסיכוי הוא ${pct(m.effect_at, 0)}: ` +
+      Object.entries(m.max_effect).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${names[k] || k} ‎±${(v * 100).toFixed(1)}`).join(" · ") +
+      `. כולם יחד: ‎±${(m.max_total * 100).toFixed(0)} נקודות האחוז.</p>` : "") +
     (sc.skill != null ? row("שיפור בחיזוי תנועת השוק 24 שע׳ קדימה", `<span dir="ltr">${(sc.skill * 100).toFixed(1)}%</span> · כיוון נכון ${sc.direction_right}/${sc.direction_total}`) : "");
 }
 
