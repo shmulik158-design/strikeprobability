@@ -23,6 +23,7 @@ from events import rss as ev_rss
 ROOT = os.path.dirname(os.path.abspath(__file__))
 LATEST = os.path.join(ROOT, "site", "latest.json")
 SERIES_DAYS = 30
+CURRENT_MAX_AGE_H = 6
 SIGNAL_MODULES = [notams, advisories, ovx, usni]
 
 # Expected data interval per source, in minutes (a source is stale when its newest data is older than 2x this).
@@ -58,7 +59,9 @@ def run_collectors(con) -> bool:
 def _latest_live(con, source):
     row = con.execute(f"SELECT observed_at, value, raw_json FROM observations WHERE source=? AND ok=1"
                       f" AND value IS NOT NULL {NOT_BACKFILL} ORDER BY observed_at DESC LIMIT 1", (source,)).fetchone()
-    return {"observed_at": row["observed_at"], **json.loads(row["raw_json"])} if row else None
+    if not row or parse_iso(now_iso()) - parse_iso(row["observed_at"]) > timedelta(hours=CURRENT_MAX_AGE_H):
+        return None     # an old value must not be shown as the current one
+    return {"observed_at": row["observed_at"], **json.loads(row["raw_json"])}
 
 
 def indicators(con) -> dict:

@@ -104,11 +104,11 @@ fetch("latest.json?" + Date.now()).then(r => r.json()).then(render).catch(e => {
 function render(d) {
   const { combined: c, il, us } = d.current;
   const src = name => d.sources.find(s => s.source === name) || {};
-  const tooOld = c && Date.now() - new Date(c.observed_at) > 6 * 36e5;   // an old number must not look current
-  if (tooOld) {
-    $("sub").innerHTML = `<span class="err">אין מספר עדכני. הערך האחרון היה ${pct(c.p_7d, 0)}, ${ago(c.observed_at)}.</span>`;
-  } else if (!c) {
-    $("sub").innerHTML = `<span class="err">אין כרגע מספר משולב: אחד הרכיבים חסר.</span>`;
+  const usWhy = /disputed or price a past event/.test(src("polymarket_us").error || "")
+    ? `השווקים הפתוחים על ארה"ב מוכרעים לפי אירוע שכבר קרה, או מושהים, ולכן המחיר שלהם לא אומר דבר על הימים הקרובים.` : "";
+  if (!c) {
+    $("sub").innerHTML = `<span class="err">אין כרגע מספר משולב: ${!us ? 'הרכיב האמריקאי חסר' : "הרכיב הישראלי חסר"}.</span> ${usWhy}` +
+      (il && !us ? ` הרכיב הישראלי לבדו: ${pct(il.p_7d, 0)}.` : "");
   } else {
     const cs = src("combined");
     $("p").innerHTML = pct(c.p_7d, 0).replace("%", "<small>%</small>");
