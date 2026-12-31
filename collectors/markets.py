@@ -8,10 +8,12 @@ ceasefire series, each turned into a 7-day strike probability:
       Converted with a constant hazard over the market's remaining window. We stay on one market
       until fewer than MIN_HORIZON_DAYS remain, then roll to the nearest-expiry market in the series.
 
-  US  "US x Iran Effective Ceasefire by <D>?"            Yes = a 14-day run with no US strike on Iran
-      begins by D. Not a "strike by D" question, so we fit a daily US strike probability q (and the
-      unknown number of quiet days so far, r) to *all* open maturities at once, then
-      P_US(7d) = 1 - (1-q)^7.
+  US  "US x Iran effective ceasefire continues through <D>?"   Yes = no US air or missile strike hits Iran
+      between the market's creation and D. All open maturities together give the survival curve
+      S(D) = P(no strike by D), and P_US(7d) = 1 - S(7d), log-interpolated between maturities.
+      Markets count from their own creation, so a disputed strike in the past drags down the older markets
+      but says nothing about the coming week; clean_us_markets() removes those.
+      (Until 15 Dec 2026 a different series, "Effective Ceasefire by <D>?", was used with a fitted model.)
 
   Combined: P(7d) = 1 - (1 - P_IL)(1 - P_US), i.e. assuming the two are independent. They are
   positively correlated in reality, so this leans high; max(P_IL, P_US) is the floor.
@@ -20,6 +22,7 @@ Kalshi is collected for comparison only and never enters the number.
 """
 import json
 import math
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -28,7 +31,7 @@ import requests
 from db import now_iso, parse_iso, to_iso, write_obs
 
 GAMMA = "https://gamma-api.polymarket.com"
-CLOB = "https://clob.polymarket.com"
+PRICE_HISTORY = "https://data-api.polymarket.com/v2/prices-history"
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 TIMEOUT = 30
 HORIZON_DAYS = 7
@@ -40,13 +43,14 @@ IL = {
     "label": "Israel x Iran",
     "title_prefix": "Israel x Iran ceasefire continues through",
     "search_query": "Israel x Iran ceasefire continues through",
+    "pattern": r"Israel x Iran ceasefire continues through",
 }
 US = {
     "key": "us",
     "label": "US x Iran",
-    "title_prefix": "US x Iran Effective Ceasefire",
-    "search_query": "US x Iran Effective Ceasefire",
-    "quiet_days": 14,
+    "title_prefix": "US x Iran effective ceasefire continues through",
+    "search_query": "US-Iran effective ceasefire continues through",
+    "pattern": r"US(-| x )Iran effective ceasefire continues through",   # event and question titles differ
 }
 SERIES = [IL, US]
 
@@ -82,13 +86,13 @@ def series_markets(series: dict, include_closed: bool = False) -> list[dict]:
         res = _get(f"{GAMMA}/public-search",
                    {"q": series["search_query"], "limit_per_type": 50, "events_status": status})
         for e in res.get("events") or []:
-            if e.get("title", "").startswith(series["title_prefix"]):
+            if re.match(series["pattern"], e.get("title", ""), re.I):
                 slugs.add(e["slug"])
     markets = []
     for slug in slugs:
         for e in _get(f"{GAMMA}/events", {"slug": slug}):
             for m in e.get("markets") or []:
-                if m.get("question", "").startswith(series["title_prefix"]) and m.get("endDate"):
+                if re.match(series["pattern"], m.get("question", ""), re.I) and m.get("endDate"):
                     m["_event_slug"] = e["slug"]
                     m["_event_start"] = e.get("startDate") or m.get("startDate") or m.get("createdAt")
                     markets.append(m)
@@ -141,101 +145,60 @@ def il_prob(yes: float, days_to_end: float) -> tuple[float, float]:
     return 1 - p_hold, 1 - math.pow(p_hold, HORIZON_DAYS / days_to_end)
 
 
-# ---- US: fit a daily strike probability to the quiet-run markets -------------------------------
-def first_quiet_run_start_dist(q: float, r: int, horizon: int, need: int) -> list[float]:
-    """Distribution of the start day (0 = today) of the first completed `need`-day run without a strike,
-    when strikes happen independently each day with probability q and `r` quiet days have already
-    passed. Index s holds P(first run starts on day s); runs already under way start at day <= 0, which
-    are folded into index 0. Yes(D) for a market = sum over s <= D."""
-    out = [0.0] * (horizon + 1)
-    if r >= need:
-        out[0] = 1.0
-        return out
-    dist = [0.0] * need          # dist[k] = P(current run length k, no completed run yet)
-    dist[r] = 1.0
-    for t in range(horizon + need):
-        nd = [0.0] * need
-        total = sum(dist)
-        if total < 1e-12:
-            break
-        nd[0] = total * q        # strike today: run resets, next run starts tomorrow
-        for k in range(need):
-            if dist[k] == 0:
-                continue
-            if k + 1 >= need:    # run completes today; it started on day t - need + 1
-                s = max(t - need + 1, 0)
-                if s <= horizon:
-                    out[s] += dist[k] * (1 - q)
-            else:
-                nd[k + 1] += dist[k] * (1 - q)
-        dist = nd
-    return out
+# ---- US: survival curve from all open maturities ------------------------------------------------
+CONTAMINATION_MARGIN = 0.05
+MIN_AGE_H_US = 12        # a newly listed market has thin, arbitrary prices for its first hours
+MIN_DAYS_US = 0.25       # a market in its last hours says nothing about the coming week
 
 
-def us_model_prices(q, r, quotes, need):
-    """quotes: list of (days_to_D, days_since_event_start). Returns model Yes prices."""
-    horizon = int(max(d for d, _ in quotes)) + 1
-    cache, out = {}, []
-    for d, since in quotes:
-        r_eff = min(r, int(since))   # strikes before market creation do not count
-        if r_eff not in cache:
-            dist = first_quiet_run_start_dist(q, r_eff, horizon, need)
-            cum, acc = [], 0.0
-            for v in dist:
-                acc += v
-                cum.append(acc)
-            cache[r_eff] = cum
-        cum = cache[r_eff]
-        out.append(cum[min(max(int(math.floor(d)), 0), len(cum) - 1)])
-    return out
+def _in_resolution(m) -> bool:
+    """A proposal or dispute is pending: the price is about a past event, not the coming week."""
+    st = m.get("umaResolutionStatuses") or "[]"
+    return bool(json.loads(st) if isinstance(st, str) else st)
 
 
-def fit_us(quotes, prices, need, r_hint=None):
-    """Least-squares fit of (q, r). With a single quote r is not identified by prices. Carrying r forward
-    from earlier fits inflated the hazard badly (r pinned near 13 -> 87% on 3 Dec 2026), so a single quote
-    assumes r=0: the quiet count starts now (decided 3 Dec 2026). r_hint is kept for the multi-quote case
-    only as documentation; the full search over r is used there."""
-    rs = [0] if len(quotes) < 2 else range(0, need)
-    best = None
-    for r in rs:
-        lo, hi = 1e-4, 0.6
-        f = lambda q: sum((a - b) ** 2 for a, b in zip(us_model_prices(q, r, quotes, need), prices))
-        for _ in range(40):  # golden-section search on q (model price is monotone in q)
-            m1, m2 = lo + (hi - lo) * 0.382, lo + (hi - lo) * 0.618
-            if f(m1) < f(m2):
-                hi = m2
-            else:
-                lo = m1
-        q = (lo + hi) / 2
-        err = f(q)
-        if best is None or err < best[0]:
-            best = (err, q, r)
-    return best  # (sse, q, r)
+def clean_us_markets(markets, prices, live):
+    """Split into (clean, excluded). "Holds through D" can only get less likely as D grows, so a market priced
+    clearly *below* a later-ending one must be pricing something before the later market was created. That
+    event lies in the window of every market created before that witness, so all of those are dropped."""
+    use, excluded = [], []
+    for m in markets:
+        (excluded if live and _in_resolution(m) else use).append(m)
+    witnesses = [w for w in markets for m in markets
+                 if _end(m) < _end(w) and _start(m) < _start(w)
+                 and prices[m["id"]] < prices[w["id"]] - CONTAMINATION_MARGIN]
+    if witnesses:
+        cutoff = min(_start(w) for w in witnesses)
+        excluded += [m for m in use if _start(m) < cutoff]
+        use = [m for m in use if _start(m) >= cutoff]
+    return sorted(use, key=_end), sorted(excluded, key=_end)
 
 
-def us_estimate(markets, at, prices_at, r_hint=None):
-    """prices_at: {market_id: yes price at `at`}. Returns dict or None."""
-    use = [m for m in markets if m["id"] in prices_at and _start(m) <= at and _end(m) > at]
+def survival_prob(points, days):
+    """P(no strike within `days`) from [(days_to_end, yes)], constant hazard between maturities (and at the
+    average rate beyond the last one)."""
+    t0, h0, rate = 0.0, 0.0, 0.0
+    for t, yes in sorted(points):
+        h = max(-math.log(min(max(yes, 1e-4), 1.0)), h0)   # cumulative hazard never decreases
+        if t > t0:
+            rate = (h - h0) / (t - t0)
+        if days <= t:
+            return math.exp(-(h0 + rate * (days - t0)))
+        t0, h0 = t, h
+    return math.exp(-h0 * days / t0)
+
+
+def us_estimate(markets, at, prices_at, live=False):
+    """prices_at: {market_id: yes price at `at`}. Returns dict or None when no usable market is open."""
+    opened = [m for m in markets if m["id"] in prices_at and _start(m) + timedelta(hours=MIN_AGE_H_US) <= at
+              and _end(m) > at + timedelta(days=MIN_DAYS_US)]
+    use, excluded = clean_us_markets(opened, prices_at, live)
     if not use:
         return None
-    use.sort(key=_end)
-    quotes = [((_end(m) - at).total_seconds() / 86400, (at - parse_iso(m["_event_start"])).total_seconds() / 86400)
-              for m in use]
-    prices = [prices_at[m["id"]] for m in use]
-    sse, q, r = fit_us(quotes, prices, US["quiet_days"], r_hint)
-    fitted = us_model_prices(q, r, quotes, US["quiet_days"])
-    return {
-        "q_daily": round(q, 5), "quiet_days_so_far": r,
-        "est_last_strike": (to_iso(at - timedelta(days=r)) if len(prices) > 1 and r < US["quiet_days"]
-                            else None),   # one market: r is assumed, not estimated
-        "rmse": round(math.sqrt(sse / len(prices)), 4),
-        "n_markets": len(prices),   # 1 = r not identified by prices; r=0 is assumed
-        "r_rule": "single_market_r0" if len(prices) == 1 else "fitted",
-        "p_7d": 1 - (1 - q) ** HORIZON_DAYS,
-        "markets": [{"market_id": m["id"], "question": m["question"], "end": m["endDate"],
-                     "yes_price": p, "fitted": round(fp, 4)} for m, p, fp in zip(use, prices, fitted)],
-        "url": market_url(use[0]),
-    }
+    points = [((_end(m) - at).total_seconds() / 86400, prices_at[m["id"]]) for m in use]
+    info = lambda ms: [_market_info(m, prices_at[m["id"]]) for m in ms]
+    return {"method": "survival", "p_7d": round(1 - survival_prob(points, HORIZON_DAYS), 5),
+            "n_markets": len(use), "markets": info(use), "excluded": info(excluded), "url": market_url(use[0])}
 
 
 # ---- Combination -------------------------------------------------------------------------------
@@ -270,33 +233,15 @@ def collect_il(con):
     _run_values["il"] = p_7d
 
 
-def _r_hint(at, last_strike):
-    """Quiet days so far, carried forward from the previous fit (used when one market can't identify r).
-    If the carried-forward run would already have reached `quiet_days` while the market still has not
-    resolved Yes, the "quiet since" assumption is contradicted by the market itself: something reset the
-    run, so restart the count at 0. (Clamping to quiet_days-1 instead pinned r at 13, where any No price
-    can only be explained by a huge daily hazard: 87% instead of ~49% on 3 Dec 2026.)"""
-    if last_strike is None:
-        return None
-    days = int((at - last_strike).total_seconds() // 86400)
-    return days if days < US["quiet_days"] else 0
-
-
 def collect_us(con):
     fetched = now_iso()
     now = parse_iso(fetched)
     markets = [m for m in series_markets(US) if _is_open(m) and _end(m) > now]
     if not markets:
         raise RuntimeError(f"no open '{US['title_prefix']}' market")
-    prev = _last_raw(con, SOURCE_US)
-    r_hint = _r_hint(now, parse_iso(prev["est_last_strike"]) if prev.get("est_last_strike") else None)
-    est = us_estimate(markets, now, {m["id"]: _yes(m) for m in markets}, r_hint)
-    by_id = {m["id"]: m for m in markets}
-    for x in est["markets"]:
-        m = by_id[x["market_id"]]
-        x.update(best_bid=m.get("bestBid"), best_ask=m.get("bestAsk"), volume_24h=m.get("volume24hr"),
-                 liquidity=m.get("liquidityNum"))
-    est["p_7d"] = round(est["p_7d"], 5)
+    est = us_estimate(markets, now, {m["id"]: _yes(m) for m in markets}, live=True)
+    if est is None:
+        raise RuntimeError(f"all {len(markets)} open US markets are disputed or price a past event")
     write_obs(con, SOURCE_US, est["p_7d"], est, ok=True, observed_at=fetched, fetched_at=fetched)
     _run_values["us"] = est["p_7d"]
 
@@ -330,9 +275,10 @@ def collect_kalshi(con):
 
 # ---- Backfill ----------------------------------------------------------------------------------
 def _history(m) -> list[tuple[int, float]]:
+    """Hourly prices. The API keeps this resolution for the last 30 days only."""
     token_yes = json.loads(m["clobTokenIds"])[0]
-    h = _get(f"{CLOB}/prices-history", {"market": token_yes, "interval": "max", "fidelity": 60})
-    return sorted((int(x["t"]), float(x["p"])) for x in h.get("history", []))
+    h = _get(PRICE_HISTORY, {"token_id": token_yes, "interval": "max", "bucket_seconds": 3600})
+    return sorted((int(x["timestamp"]), float(x["price"])) for x in h.get("data", []))
 
 
 def _price_at(hist, ts, max_age=3 * 3600):
@@ -352,7 +298,7 @@ def backfill(con, days: int = BACKFILL_DAYS) -> dict:
     hist = {m["id"]: _history(m) for m in il_all + us_all}
 
     counts = {"il": 0, "us": 0, "combined": 0}
-    il_cur, last_strike, t = None, None, start
+    il_cur, t = None, start
     while t <= now:
         ts = t.timestamp()
         p_il = p_us = None
@@ -373,13 +319,9 @@ def backfill(con, days: int = BACKFILL_DAYS) -> dict:
             if _start(um) <= t < _end(um) and (p := _price_at(hist[um["id"]], ts)) is not None:
                 prices[um["id"]] = p
         if prices:
-            r_hint = _r_hint(t, last_strike)
-            est = us_estimate(us_all, t, prices, r_hint)
+            est = us_estimate(us_all, t, prices)
             if est:
                 p_us = est["p_7d"]
-                if est["est_last_strike"]:
-                    last_strike = parse_iso(est["est_last_strike"])
-                est["p_7d"] = round(p_us, 5)
                 write_obs(con, SOURCE_US, p_us, {**est, "backfill": True},
                           ok=True, observed_at=to_iso(t), fetched_at=fetched)
                 counts["us"] += 1
@@ -400,49 +342,32 @@ COLLECTORS = [(SOURCE_IL, collect_il), (SOURCE_US, collect_us), (SOURCE_COMBINED
               (SOURCE_KALSHI, collect_kalshi)]
 
 
-def refit_single_market_history(con) -> int:
-    """One-time fix (3 Dec 2026): recompute stored US rows that rested on one market with the r=0 rule,
-    and the combined rows at the same timestamps. Idempotent: rows already marked r_rule are skipped."""
-    n = 0
-    rows = con.execute("SELECT observed_at, raw_json FROM observations WHERE source=? AND ok=1 AND value IS NOT NULL",
-                       (SOURCE_US,)).fetchall()
-    for row in rows:
-        raw = json.loads(row["raw_json"])
-        ms = raw.get("markets") or []
-        if len(ms) != 1 or raw.get("r_rule") == "single_market_r0":
-            continue
-        at = parse_iso(row["observed_at"])
-        days = (parse_iso(ms[0]["end"]) - at).total_seconds() / 86400
-        _, q, _ = fit_us([(days, 0.0)], [ms[0]["yes_price"]], US["quiet_days"])
-        p_us = 1 - (1 - q) ** HORIZON_DAYS
-        raw.update(q_daily=round(q, 5), quiet_days_so_far=0, est_last_strike=None, n_markets=1,
-                   p_7d=round(p_us, 5), r_rule="single_market_r0")
-        ms[0]["fitted"] = round(us_model_prices(q, 0, [(days, 0.0)], US["quiet_days"])[0], 4)
-        con.execute("UPDATE observations SET value=?, raw_json=? WHERE source=? AND observed_at=?",
-                    (p_us, json.dumps(raw), SOURCE_US, row["observed_at"]))
-        n += 1
-    if not n:
+def fill_us_gap(con) -> int:
+    """Rebuild US and combined values for runs that stored an IL value but no US value (15-31 Dec 2026, when the
+    previous US series had ended). Rows are marked backfill. Runs only while the newest US value still comes from
+    the old series: later gaps stay gaps, because price history cannot tell which markets were in dispute."""
+    if _last_raw(con, SOURCE_US).get("method") == "survival":
         return 0
-    # Combined rows are stamped a few seconds after their US row in live runs (same timestamp in backfill):
-    # take the US row at or just before each combined row.
-    for c in con.execute("SELECT observed_at, raw_json FROM observations WHERE source=? AND ok=1 AND value IS NOT NULL",
-                         (SOURCE_COMBINED,)).fetchall():
-        u = con.execute("SELECT observed_at, value, raw_json FROM observations WHERE source=? AND ok=1 AND value IS NOT"
-                        " NULL AND observed_at<=? ORDER BY observed_at DESC LIMIT 1",
-                        (SOURCE_US, c["observed_at"])).fetchone()
-        if not u or "single_market_r0" not in u["raw_json"]:
+    last = con.execute("SELECT MAX(observed_at) FROM observations WHERE source=? AND ok=1", (SOURCE_US,)).fetchone()[0]
+    il = con.execute("SELECT observed_at, value FROM observations WHERE source=? AND ok=1 AND value IS NOT NULL"
+                     " AND observed_at>? ORDER BY observed_at", (SOURCE_IL, last or "")).fetchall()
+    il = [r for r in il if parse_iso(now_iso()) - parse_iso(r["observed_at"]) < timedelta(days=29)]
+    if len(il) < 6:          # an ordinary short outage
+        return 0
+    first = parse_iso(il[0]["observed_at"])
+    markets = [m for m in series_markets(US, include_closed=True) if _end(m) > first]
+    hist = {m["id"]: _history(m) for m in markets}
+    fetched, n = now_iso(), 0
+    for r in il:
+        t = parse_iso(r["observed_at"])
+        prices = {m["id"]: p for m in markets
+                  if _start(m) <= t < _end(m) and (p := _price_at(hist[m["id"]], t.timestamp())) is not None}
+        est = us_estimate(markets, t, prices) if prices else None
+        if est is None:
             continue
-        if parse_iso(c["observed_at"]) - parse_iso(u["observed_at"]) > timedelta(minutes=10):
-            continue
-        craw = json.loads(c["raw_json"])
-        if craw.get("p_il") is None:
-            continue
-        craw["p_us"] = u["value"]
-        p = combine(craw["p_il"], u["value"])
-        craw["p_7d"] = round(p, 5)
-        con.execute("UPDATE observations SET value=?, raw_json=? WHERE source=? AND observed_at=?",
-                    (p, json.dumps(craw), SOURCE_COMBINED, c["observed_at"]))
-        con.execute("UPDATE forecasts SET p_market=?, p_model=?, adjustments_json=? WHERE ts=?",
-                    (p, p, json.dumps({"p_il": craw["p_il"], "p_us": u["value"]}), c["observed_at"]))
+        p = combine(r["value"], est["p_7d"])
+        for src, v, raw in ((SOURCE_US, est["p_7d"], est),
+                            (SOURCE_COMBINED, p, {"p_il": r["value"], "p_us": est["p_7d"], "p_7d": round(p, 5)})):
+            write_obs(con, src, v, {**raw, "backfill": True}, ok=True, observed_at=r["observed_at"], fetched_at=fetched)
+        n += 1
     return n
-

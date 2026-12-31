@@ -18,6 +18,7 @@ from db import connect, now_iso, parse_iso, write_obs
 from events import cluster as ev_cluster
 from events import extract as ev_extract
 from events import fetch as ev_fetch
+from events import rss as ev_rss
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 LATEST = os.path.join(ROOT, "site", "latest.json")
@@ -31,9 +32,10 @@ for _m in SIGNAL_MODULES:
     COLLECTORS += _m.COLLECTORS
     FREQ_MIN.update(_m.FREQ_MIN)
 # Phase 2: event layer (fetch -> extract -> cluster), in this order.
-COLLECTORS += [(ev_fetch.SOURCE, ev_fetch.collect), (ev_extract.SOURCE, ev_extract.collect),
+COLLECTORS += [(ev_rss.SOURCE, ev_rss.collect), (ev_fetch.SOURCE, ev_fetch.collect),
+               (ev_extract.SOURCE, ev_extract.collect),
                (ev_cluster.SOURCE_EVENTS, ev_cluster.collect_or_skip)]
-FREQ_MIN.update({ev_fetch.SOURCE: 30, ev_extract.SOURCE: 30, ev_cluster.SOURCE_EVENTS: 30,
+FREQ_MIN.update({ev_fetch.SOURCE: 60, ev_rss.SOURCE: 30, ev_extract.SOURCE: 30, ev_cluster.SOURCE_EVENTS: 30,
                  ev_cluster.SOURCE_COVERAGE: 30})
 NOT_BACKFILL = "AND raw_json NOT LIKE '%\"backfill\": true%'"
 
@@ -141,6 +143,25 @@ def export(con) -> dict:
     return out
 
 
+ALERT_AFTER_H = {mk.SOURCE_COMBINED: 3, ev_rss.SOURCE: 6}
+ALERT_TEXT = {mk.SOURCE_COMBINED: "The headline probability has not updated", ev_rss.SOURCE: "No news feed has worked"}
+
+
+def write_problems(con):
+    """data/problems.txt: one line per serious outage, empty when healthy. The workflow turns it into an issue."""
+    lines, now = [], parse_iso(now_iso())
+    for source, hours in ALERT_AFTER_H.items():
+        last = con.execute(f"SELECT MAX(observed_at) FROM observations WHERE source=? AND ok=1 {NOT_BACKFILL}",
+                           (source,)).fetchone()[0]
+        if last is None or now - parse_iso(last) > timedelta(hours=hours):
+            err = con.execute("SELECT raw_json FROM observations WHERE source=? AND ok=0 ORDER BY fetched_at DESC LIMIT 1",
+                              (source,)).fetchone()
+            why = json.loads(err[0]).get("error", "") if err else ""
+            lines.append(f"- {ALERT_TEXT[source]} since {last or 'the start'}. {why}")
+    with open(os.path.join(ROOT, "data", "problems.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backfill", action="store_true")
@@ -157,11 +178,16 @@ def main():
             except Exception as e:
                 print(f"[fail] backfill: {e}", file=sys.stderr)
                 traceback.print_exc()
-        n = mk.refit_single_market_history(con)   # one-time; no-op once every row is refit
-        if n:
+        try:
+            n = mk.fill_us_gap(con)
             con.commit()
-            print(f"[ok]   refit {n} single-market US rows with r=0")
+            if n:
+                print(f"[ok]   filled {n} missing US/combined values from price history")
+        except Exception as e:
+            con.rollback()
+            print(f"[fail] gap fill: {e}", file=sys.stderr)
         run_collectors(con)
+        write_problems(con)
     out = export(con)
     c = out["current"]
     if c["combined"]:

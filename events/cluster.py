@@ -127,4 +127,8 @@ def collect_or_skip(con):
     last = con.execute("SELECT MAX(fetched_at) FROM observations WHERE source='haiku_extract' AND ok=1").fetchone()[0]
     if not last or parse_iso(now_iso()) - parse_iso(last) > timedelta(minutes=90):
         raise RuntimeError(f"extraction has not succeeded since {last}; 24h counts would undercount")
+    # Classification "succeeds" with nothing to classify, so also require that headlines are arriving.
+    news = con.execute("SELECT MAX(fetched_at) FROM observations WHERE source IN ('gdelt', 'news_rss') AND ok=1").fetchone()[0]
+    if not news or parse_iso(now_iso()) - parse_iso(news) > timedelta(hours=3):
+        raise RuntimeError(f"no news source has worked since {news}; 24h counts would undercount")
     collect(con)

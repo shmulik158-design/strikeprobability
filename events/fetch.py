@@ -30,7 +30,9 @@ def normalize_title(title: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-BACKOFF_S = [10, 20, 40, 60]   # shared CI runners hit 429 often; 5 of 11 runs failed with 6-24s waits
+BACKOFF_S = [15]               # one retry; the rest is left to _due(), so we do not hammer a blocked API
+MIN_INTERVAL_MIN = 55
+MAX_WAIT_MIN = 6 * 60
 SPLIT_DEPTH = 3                # a capped window is halved up to 3 times (at most 8 sub-windows)
 
 
@@ -68,32 +70,50 @@ def _fetch_window(start, end, depth=0) -> tuple[list, int]:
     return a1 + a2, c1 + c2
 
 
+def _due(con, now) -> bool:
+    """At most one fetch an hour, and after consecutive failures wait 1, 2, 4, then 6 hours."""
+    rows = con.execute("SELECT fetched_at, ok FROM observations WHERE source=? ORDER BY fetched_at DESC LIMIT 5",
+                       (SOURCE,)).fetchall()
+    if not rows:
+        return True
+    fails = next((i for i, r in enumerate(rows) if r["ok"]), len(rows))
+    wait = min(MIN_INTERVAL_MIN * 2 ** max(fails - 1, 0), MAX_WAIT_MIN)
+    return now - parse_iso(rows[0]["fetched_at"]) >= timedelta(minutes=wait)
+
+
+def store_articles(con, items, fetched) -> dict:
+    """items: (url, title, outlet, published_at). Skips known URLs and recent identical headlines."""
+    since = to_iso(parse_iso(fetched) - timedelta(days=DEDUPE_DAYS))
+    c = {"new": 0, "dup_url": 0, "dup_title": 0}
+    for url, title, outlet, published in items:
+        if not url or not title:
+            continue
+        tn = normalize_title(title)
+        if con.execute("SELECT 1 FROM articles WHERE url=?", (url,)).fetchone():
+            c["dup_url"] += 1
+        elif con.execute("SELECT 1 FROM articles WHERE title_norm=? AND published_at>=?", (tn, since)).fetchone():
+            c["dup_title"] += 1
+        else:
+            con.execute("INSERT INTO articles(url, title, outlet, published_at, extracted_json, title_norm, fetched_at)"
+                        " VALUES (?,?,?,?,NULL,?,?)", (url, title, outlet, published, tn, fetched))
+            c["new"] += 1
+    return c
+
+
 def collect(con):
     fetched = now_iso()
     now = parse_iso(fetched)
-    last = con.execute("SELECT MAX(fetched_at) FROM articles").fetchone()[0]
+    if not _due(con, now):
+        return
+    last = con.execute("SELECT MAX(observed_at) FROM observations WHERE source=? AND ok=1", (SOURCE,)).fetchone()[0]
     start = parse_iso(last) - timedelta(minutes=15) if last else now - timedelta(hours=FIRST_RUN_HOURS)
     start = max(start, now - timedelta(days=1))
     articles, still_capped = _fetch_window(start, now)
-    since = to_iso(now - timedelta(days=DEDUPE_DAYS))
-    new = dup_url = dup_title = 0
-    for a in articles:
-        url, title = a.get("url"), (a.get("title") or "").strip()
-        if not url or not title:
-            continue
-        if con.execute("SELECT 1 FROM articles WHERE url=?", (url,)).fetchone():
-            dup_url += 1
-            continue
-        tn = normalize_title(title)
-        if con.execute("SELECT 1 FROM articles WHERE title_norm=? AND published_at>=?", (tn, since)).fetchone():
-            dup_title += 1
-            continue
-        seen = a.get("seendate")  # 20261121T214500Z
-        published = to_iso(datetime.strptime(seen, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)) if seen else fetched
-        con.execute("INSERT INTO articles(url, title, outlet, published_at, extracted_json, title_norm, fetched_at)"
-                    " VALUES (?,?,?,?,NULL,?,?)", (url, title, a.get("domain"), published, tn, fetched))
-        new += 1
-    write_obs(con, SOURCE, float(new), {"returned": len(articles), "new": new, "dup_url": dup_url,
-                                       "dup_title": dup_title, "window_start": to_iso(start),
-                                       "capped_windows": still_capped},
+    def published(a):   # 20261121T214500Z
+        seen = a.get("seendate")
+        return to_iso(datetime.strptime(seen, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)) if seen else fetched
+    c = store_articles(con, [(a.get("url"), (a.get("title") or "").strip(), a.get("domain"), published(a))
+                             for a in articles], fetched)
+    write_obs(con, SOURCE, float(c["new"]), {"returned": len(articles), **c, "window_start": to_iso(start),
+                                             "capped_windows": still_capped},
               ok=True, observed_at=fetched, fetched_at=fetched)

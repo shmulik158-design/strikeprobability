@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: write   # force-push tracker.db to the data branch; weekly backup release
+  issues: write     # the outage alert
   pages: write      # deploy site/
   id-token: write   # required by deploy-pages
   actions: write    # keepalive (gh workflow enable) and the self-dispatch chain
@@ -45,12 +46,20 @@ jobs:
       - name: Restore tracker.db from the data branch
         run: |
           mkdir -p data
-          if git fetch --depth=1 origin data; then
-            git show FETCH_HEAD:tracker.db > data/tracker.db
-            echo "restored $(stat -c%s data/tracker.db) bytes"
-          else
-            echo "no data branch yet; starting with an empty database"
-          fi
+          # Only a definite "the branch does not exist" may start an empty database. On 18 Dec 2026 a network
+          # timeout was taken for that, and the empty database replaced a month of history.
+          for i in 1 2 3 4; do
+            rc=0; timeout 60 git ls-remote --exit-code --heads origin data >/dev/null || rc=$?
+            if [ "$rc" = 2 ]; then echo "no data branch yet; starting with an empty database"; exit 0; fi
+            if [ "$rc" = 0 ] && timeout 90 git fetch --depth=1 origin data; then
+              git show FETCH_HEAD:tracker.db > data/tracker.db
+              cp data/tracker.db "$RUNNER_TEMP/before.db"
+              echo "restored $(stat -c%s data/tracker.db) bytes"; exit 0
+            fi
+            echo "restore attempt $i failed"; sleep $((i * 10))
+          done
+          echo "::error::could not restore tracker.db; stopping so the stored history is not overwritten"
+          exit 1
 
       - name: Collect and export
         env:
@@ -63,7 +72,14 @@ jobs:
         env:
           TOKEN: ${{ github.token }}
         run: |
-          python -c "import sqlite3; c=sqlite3.connect('data/tracker.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'"
+          python - <<'PY'
+          import os, sqlite3
+          count = lambda p: sqlite3.connect(p).execute("SELECT COUNT(*) FROM observations").fetchone()[0]
+          assert sqlite3.connect("data/tracker.db").execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+          before = os.path.join(os.environ["RUNNER_TEMP"], "before.db")
+          if os.path.exists(before):   # observations are only ever added
+              assert count("data/tracker.db") >= count(before), "database shrank; refusing to overwrite history"
+          PY
           tmp=$(mktemp -d)
           cp data/tracker.db "$tmp/"
           cd "$tmp"
@@ -72,6 +88,20 @@ jobs:
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -qm "data $(date -u +%Y-%m-%dT%H:%MZ)"
           git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+
+      - name: Open or close the outage issue
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Meter outage"
+        run: |
+          n=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --author "app/github-actions" --json number,title --jq "[.[]|select(.title==\"$TITLE\")][0].number // empty")
+          if [ -s data/problems.txt ]; then
+            cat data/problems.txt
+            [ -n "$n" ] || gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --assignee "$GITHUB_REPOSITORY_OWNER" --body-file data/problems.txt
+          elif [ -n "$n" ]; then
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Recovered."
+          fi
 
       - uses: actions/configure-pages@v6
 

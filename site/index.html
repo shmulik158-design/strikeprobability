@@ -52,11 +52,12 @@
 </head>
 <body>
 <main>
-  <h1>מד סיכון תקיפה באיראן · שלב 0: שוק בלבד</h1>
+  <h1>מד סיכון תקיפה באיראן · לפי שווקי חיזוי</h1>
 
   <section class="card">
     <div class="big" id="p">—</div>
     <div class="sub" id="sub">טוען…</div>
+    <p class="note" id="caveat"></p>
     <div class="meta" id="meta"></div>
   </section>
 
@@ -103,7 +104,10 @@ fetch("latest.json?" + Date.now()).then(r => r.json()).then(render).catch(e => {
 function render(d) {
   const { combined: c, il, us } = d.current;
   const src = name => d.sources.find(s => s.source === name) || {};
-  if (!c) {
+  const tooOld = c && Date.now() - new Date(c.observed_at) > 6 * 36e5;   // an old number must not look current
+  if (tooOld) {
+    $("sub").innerHTML = `<span class="err">אין מספר עדכני. הערך האחרון היה ${pct(c.p_7d, 0)}, ${ago(c.observed_at)}.</span>`;
+  } else if (!c) {
     $("sub").innerHTML = `<span class="err">אין כרגע מספר משולב: אחד הרכיבים חסר.</span>`;
   } else {
     const cs = src("combined");
@@ -123,14 +127,14 @@ function render(d) {
   ] : [cell("ישראל ↔ איראן", `<span class="err">חסר</span>`)];
   const usCell = us ? [
     cell(`<span class="dot" style="background:var(--us)"></span>ארה"ב → איראן · 7 ימים`, `<span class="pc">${pct(us.p_7d)}</span>`),
-    cell("קצב תקיפה יומי (מותאם)", `${pct(us.q_daily)} · שגיאת התאמה ${pct(us.rmse)}`),
-    cell("תקיפה אחרונה (הערכה)", us.est_last_strike ? `${new Date(us.est_last_strike).toLocaleDateString("he-IL")} (${us.quiet_days_so_far} ימי שקט)`
-      : us.n_markets === 1 ? "לא ניתן לזהות משוק אחד; מניחים שהשקט מתחיל עכשיו" : "—"),
-    cell("שווקים", us.markets.map(m =>
-      `<span dir="ltr">${esc(m.question.replace("US x Iran Effective Ceasefire by ", "by "))} ${m.yes_price}</span>`).join("<br>") +
-      `<br><a href="${esc(us.url)}" target="_blank" rel="noopener">לשוק</a>`),
+    cell("שוק קרוב", `<a href="${esc(us.url)}" target="_blank" rel="noopener" dir="ltr">${esc(us.markets[0].question)}</a>`),
+    cell("סיכוי לתקיפה עד", us.markets.map(m => `${new Date(m.end).toLocaleDateString("he-IL")}: ${pct(1 - m.yes_price, 0)}`).join("<br>")),
+    cell("נפח 24 שע׳ · נזילות", `${money(us.markets[0].volume_24h)} · ${money(us.markets[0].liquidity)}`),
   ] : [cell('ארה"ב → איראן', `<span class="err">חסר</span>`)];
   $("meta").innerHTML = ilCell.join("") + usCell.join("");
+  $("caveat").innerHTML = us && us.excluded?.length
+    ? `<b>המספר פחות אמין כרגע.</b> ${us.excluded.length} שווקים על ארה"ב לא נכללים בחישוב, כי המחיר שלהם משקף מחלוקת על אירוע שכבר קרה ולא את הסיכון קדימה. נשארו ${us.n_markets} שווקים.`
+    : "";
   chart(d);
   signals(d);
   $("sources").innerHTML = d.sources.map(s => {
@@ -145,9 +149,10 @@ function render(d) {
     `<p><b>ישראל:</b> <span dir="ltr">"${esc(d.series_def.il.title_prefix)}…"</span>. הפסקת האש נשברת אם ישראל <i>או איראן</i> ` +
     `מבצעות תקיפה אווירית או טילית שפוגעת בשטח השנייה. ההסתברות היא 1 פחות מחיר ה-Yes, מנורמלת ל-${d.horizon_days} ימים ` +
     `בהנחת סיכון קבוע לאורך חלון השוק. עוברים לשוק הבא בסדרה כשנותרים לשוק הנוכחי פחות מ-${d.horizon_days} ימים (קו מקווקו בגרף).</p>` +
-    `<p><b>ארה"ב:</b> <span dir="ltr">"${esc(d.series_def.us.title_prefix)} by…"</span>. השוק נפתר ב-Yes אם עד התאריך מתחילה ` +
-    `תקופה של ${d.series_def.us.quiet_days} ימים רצופים בלי תקיפה אמריקאית. ממחירי כל התאריכים הפתוחים מחלצים הסתברות ` +
-    `יומית לתקיפה, ואת מספר ימי השקט שכבר עברו, כך שהמודל ישחזר את המחירים. מזה מחשבים את ההסתברות ל-${d.horizon_days} ימים.</p>` +
+    `<p><b>ארה"ב:</b> <span dir="ltr">"${esc(d.series_def.us.title_prefix)}…"</span>. השוק נפתר ב-No אם תקיפה אווירית או טילית ` +
+    `אמריקאית פוגעת בשטח איראן עד התאריך. מכל התאריכים הפתוחים בונים עקומה של הסיכוי שלא תהיה תקיפה, וקוראים ממנה את ` +
+    `${d.horizon_days} הימים הקרובים. שווקים שנמצאים במחלוקת על אירוע מהעבר לא נכללים. עד 15.12.2026 הרכיב הזה חושב משוק אחר, ` +
+    `ולכן ערכים מלפני התאריך הזה לא ניתנים להשוואה ישירה.</p>` +
     `<p><b>שילוב:</b> P = 1 − (1 − P<sub>ישראל</sub>)(1 − P<sub>ארה"ב</sub>), בהנחה שהשניים בלתי תלויים. ` +
     `במציאות הם קשורים זה לזה, ולכן המספר נוטה לצד הגבוה. הרף התחתון הוא הגבוה מבין השניים. ` +
     `Kalshi נאסף להשוואה בלבד. נוצר ${fmtTime(d.generated_at)}.</p>`;
@@ -158,7 +163,8 @@ function signals(d) {
   const missing = n => {
     const s = src(n);
     const why = !s.error ? "" : /not set/.test(s.error) ? "אין מפתח API"
-      : /no classified|has not succeeded/.test(s.error) ? "הסיווג לא רץ" : esc(s.error.slice(0, 80));
+      : /no classified|has not succeeded/.test(s.error) ? "הסיווג לא רץ"
+      : /no news source/.test(s.error) ? "אין מקור חדשות פעיל" : esc(s.error.slice(0, 80));
     return `<span class="err">חסר${why ? " (" + why + ")" : ""}</span>`;
   };
   const staleTag = n => src(n).stale ? ` · <span class="err">ישן</span>` : "";
