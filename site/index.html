@@ -73,7 +73,17 @@
   </section>
 
   <section class="card">
-    <h2>אותות (שלב 1 · עדיין לא נכנסים למספר)</h2>
+    <h2>מה אומרים מקבלי ההחלטות · 72 שעות</h2>
+    <div id="statements"></div>
+  </section>
+
+  <section class="card">
+    <h2>השפעת האותות על המספר</h2>
+    <div id="model"></div>
+  </section>
+
+  <section class="card">
+    <h2>אותות</h2>
     <div id="signals"></div>
   </section>
 
@@ -104,14 +114,19 @@ fetch("latest.json?" + Date.now()).then(r => r.json()).then(render).catch(e => {
 function render(d) {
   const { combined: c, il, us } = d.current;
   const src = name => d.sources.find(s => s.source === name) || {};
+  const rng = d.current.us_range, m = d.model || {};
   const usWhy = /disputed or price a past event/.test(src("polymarket_us").error || "")
     ? `השווקים הפתוחים על ארה"ב מוכרעים לפי אירוע שכבר קרה, או מושהים, ולכן המחיר שלהם לא אומר דבר על הימים הקרובים.` : "";
-  if (!c) {
+  if (!c && rng && rng.combined_low != null) {
+    $("p").innerHTML = `<span style="font-size:.6em"><small>~</small>${Math.round(rng.combined_low * 100)}–${Math.round(rng.combined_high * 100)}<small>%</small></span>`;
+    $("sub").innerHTML = `<b>הערכה גסה, לא מחיר שוק.</b> ההסתברות שארה"ב או ישראל יתקפו באיראן ב-${d.horizon_days} הימים הקרובים · ` +
+      `עודכן ${fmtTime(rng.observed_at)} (${ago(rng.observed_at)}). ${usWhy}`;
+  } else if (!c) {
     $("sub").innerHTML = `<span class="err">אין כרגע מספר משולב: ${!us ? 'הרכיב האמריקאי חסר' : "הרכיב הישראלי חסר"}.</span> ${usWhy}` +
       (il && !us ? ` הרכיב הישראלי לבדו: ${pct(il.p_7d, 0)}.` : "");
   } else {
     const cs = src("combined");
-    $("p").innerHTML = pct(c.p_7d, 0).replace("%", "<small>%</small>");
+    $("p").innerHTML = pct(m.p_model ?? c.p_7d, 0).replace("%", "<small>%</small>");
     $("sub").innerHTML =
       `ההסתברות שארה"ב או ישראל יתקפו באיראן ב-${d.horizon_days} הימים הקרובים, לפי שווקי Polymarket` +
       ` · עודכן ${fmtTime(c.observed_at)} (${ago(c.observed_at)})` +
@@ -130,6 +145,10 @@ function render(d) {
     cell("שוק קרוב", `<a href="${esc(us.url)}" target="_blank" rel="noopener" dir="ltr">${esc(us.markets[0].question)}</a>`),
     cell("סיכוי לתקיפה עד", us.markets.map(m => `${new Date(m.end).toLocaleDateString("he-IL")}: ${pct(1 - m.yes_price, 0)}`).join("<br>")),
     cell("נפח 24 שע׳ · נזילות", `${money(us.markets[0].volume_24h)} · ${money(us.markets[0].liquidity)}`),
+  ] : rng ? [
+    cell(`<span class="dot" style="background:var(--us)"></span>ארה"ב → איראן · הערכה`, `<span class="pc" dir="ltr">${pct(rng.low, 0)}–${pct(rng.high, 0)}</span>`),
+    ...rng.items.map(x => cell({ paused: "שוק מושהה, מחיר אחרון", gulf: "שוק עקיף: תקיפה איראנית במפרץ", last: "ערך שוק אחרון תקין" }[x.kind],
+      `${pct(x.p_7d, 0)} · ` + (x.url ? `<a href="${esc(x.url)}" target="_blank" rel="noopener" dir="ltr">${esc(x.question)}</a>` : ago(x.observed_at)))),
   ] : [cell('ארה"ב → איראן', `<span class="err">חסר</span>`)];
   $("meta").innerHTML = ilCell.join("") + usCell.join("");
   $("caveat").innerHTML = us && us.excluded?.length
@@ -137,6 +156,8 @@ function render(d) {
     : "";
   chart(d);
   signals(d);
+  statements(d);
+  modelCard(d);
   $("sources").innerHTML = d.sources.map(s => {
     const color = s.error ? "var(--bad)" : s.stale ? "var(--warn)" : "var(--ok)";
     const status = s.error ? `<span class="err">נכשל: ${esc(s.error)}</span>`
@@ -156,6 +177,39 @@ function render(d) {
     `<p><b>שילוב:</b> P = 1 − (1 − P<sub>ישראל</sub>)(1 − P<sub>ארה"ב</sub>), בהנחה שהשניים בלתי תלויים. ` +
     `במציאות הם קשורים זה לזה, ולכן המספר נוטה לצד הגבוה. הרף התחתון הוא הגבוה מבין השניים. ` +
     `Kalshi נאסף להשוואה בלבד. נוצר ${fmtTime(d.generated_at)}.</p>`;
+}
+
+const WHO = { trump: "טראמפ", us_defense: "פנטגון וצבא ארה״ב", us_official: "ממשל ארה״ב", netanyahu: "נתניהו",
+  il_defense: "כ״ץ וצה״ל", il_official: "גורמים בישראל", ir_supreme_leader: "המנהיג העליון", ir_military: "משמרות המהפכה והצבא", ir_official: "ממשלת איראן" };
+const toneText = v => v >= 1.5 ? "תקיפה מיידית" : v >= .75 ? "מאיים" : v >= .25 ? "נוטה להסלמה" : v > -.25 ? "ניטרלי" : v > -.75 ? "נוטה להרגעה" : v > -1.5 ? "מעדיף הידברות" : "שולל תקיפה";
+const toneTag = v => `<span dir="ltr">${v > 0 ? "+" : ""}${v}</span> ${toneText(v)}`;
+
+function statements(d) {
+  const s = (d.indicators || {}).statements, err = (d.sources.find(x => x.source === "statements") || {}).error;
+  if (!s) { $("statements").innerHTML = `<span class="err">חסר</span>${err ? ` <span class="note" dir="ltr">${esc(err.slice(0, 90))}</span>` : ""}`; return; }
+  const row = (k, v) => `<div class="src"><span>${k}</span><span>${v}</span></div>`;
+  const side = { US: 'ארה"ב', Israel: "ישראל", Iran: "איראן" };
+  $("statements").innerHTML =
+    `<p class="note">הסולם: ‎−2 שולל תקיפה, 0 ניטרלי, ‎+2 תקיפה הוכרזה כמיידית. הסיווג נעשה אוטומטית ועלול לטעות.</p>` +
+    Object.entries(s.sides).map(([k, v]) => row(`<b>${side[k]}</b>`, toneTag(v))).join("") +
+    (s.recent || []).map(r => row(`${WHO[r.speaker] || esc(r.speaker)} · ${ago(r.published_at)}`,
+      `<span dir="ltr">${r.stance > 0 ? "+" : ""}${r.stance}</span> · ${esc(r.summary)} · <a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.outlet)}</a>${r.direct ? " (מקור ישיר)" : ""}`)).join("");
+}
+
+function modelCard(d) {
+  const m = d.model || {}, sc = m.score || {};
+  if (m.error) { $("model").innerHTML = `<span class="err">החישוב נכשל: ${esc(m.error)}</span>`; return; }
+  const names = { statements: "הצהרות", events: "אירועים חמורים", aircraft: "מתדלקים", ovx: "תנודתיות נפט", coverage: "עוצמת סיקור", advisories: "אזהרות מסע" };
+  const row = (k, v) => `<div class="src"><span>${k}</span><span>${v}</span></div>`;
+  const dirn = v => v > .005 ? "מעלה" : v < -.005 ? "מוריד" : "ללא שינוי";
+  const status = sc.active ? `האותות משפיעים על המספר, כי בבדיקה לאחור הם שיפרו אותו.`
+    : sc.n < sc.min_n ? `האותות עוד לא משפיעים על המספר: יש ${sc.n} נקודות בדיקה מתוך ${sc.min_n} הדרושות.`
+    : `האותות לא משפיעים על המספר, כי בבדיקה לאחור הם לא שיפרו אותו.`;
+  $("model").innerHTML = `<p>${status}</p>` +
+    (m.p_adjusted != null ? row("שוק לבדו ← עם האותות", `${pct(m.p_market)} ← ${pct(m.p_adjusted)}`) : "") +
+    Object.entries(m.parts || {}).map(([k, p]) => row(names[k] || k, dirn(p.logit) + (p.z != null ? ` · <span dir="ltr">z=${p.z}</span>` : ""))).join("") +
+    Object.entries(m.waiting || {}).map(([k, w]) => row(names[k] || k, w === "missing" ? "חסר" : `אוסף נתוני בסיס (עוד ${parseInt(w)} ימים)`)).join("") +
+    (sc.skill != null ? row("שיפור בחיזוי תנועת השוק 24 שע׳ קדימה", `<span dir="ltr">${(sc.skill * 100).toFixed(1)}%</span> · כיוון נכון ${sc.direction_right}/${sc.direction_total}`) : "");
 }
 
 function signals(d) {
@@ -183,6 +237,11 @@ function signals(d) {
   rows.push(["OVX · תנודתיות נפט", ind.ovx
     ? `${ind.ovx.value.toFixed(1)} · z=${ind.ovx.z30 > 0 ? "+" : ""}${ind.ovx.z30.toFixed(2)} מול 30 ימי מסחר (${new Date(ind.ovx.date).toLocaleDateString("he-IL")})${staleTag("ovx")}`
     : missing("ovx")]);
+  const ac = ind.aircraft, sum = o => Object.values(o || {}).reduce((a, b) => a + b, 0);
+  rows.push(["מתדלקים אמריקאיים מחוץ לאמריקה · 24 שע׳", ac
+    ? `${ac.value} · כרגע באוויר ${sum(ac.tankers)}, מהם מזרחה מעל האטלנטי ${ac.eastbound}` +
+      (ac.runs_24h < 40 ? ` · <span class="err">נאסף רק מ-${ac.runs_24h} דגימות</span>` : "") + staleTag("aircraft")
+    : missing("aircraft")]);
   rows.push(["נושאות מטוסים ב-CENTCOM", ind.usni
     ? `${ind.usni.carriers.length} <span dir="ltr">(${ind.usni.carriers.join(", ")})</span>` +
       (ind.usni.change_vs_prev ? ` · שינוי ${ind.usni.change_vs_prev > 0 ? "+" : ""}${ind.usni.change_vs_prev}` : "") +

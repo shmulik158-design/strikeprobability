@@ -11,7 +11,7 @@ import sys
 import traceback
 from datetime import timedelta
 
-from collectors import advisories, notams, ovx, usni
+from collectors import advisories, aircraft, notams, ovx, usni
 from collectors import markets as mk
 from collectors.common import recent_changes
 from db import connect, now_iso, parse_iso, write_obs
@@ -19,12 +19,14 @@ from events import cluster as ev_cluster
 from events import extract as ev_extract
 from events import fetch as ev_fetch
 from events import rss as ev_rss
+from events import statements as ev_st
+from model import combine as model
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 LATEST = os.path.join(ROOT, "site", "latest.json")
 SERIES_DAYS = 30
 CURRENT_MAX_AGE_H = 6
-SIGNAL_MODULES = [notams, advisories, ovx, usni]
+SIGNAL_MODULES = [notams, advisories, ovx, usni, aircraft]
 
 # Expected data interval per source, in minutes (a source is stale when its newest data is older than 2x this).
 FREQ_MIN = {mk.SOURCE_COMBINED: 30, mk.SOURCE_IL: 30, mk.SOURCE_US: 30, mk.SOURCE_KALSHI: 30}
@@ -35,9 +37,9 @@ for _m in SIGNAL_MODULES:
 # Phase 2: event layer (fetch -> extract -> cluster), in this order.
 COLLECTORS += [(ev_rss.SOURCE, ev_rss.collect), (ev_fetch.SOURCE, ev_fetch.collect),
                (ev_extract.SOURCE, ev_extract.collect),
-               (ev_cluster.SOURCE_EVENTS, ev_cluster.collect_or_skip)]
+               (ev_cluster.SOURCE_EVENTS, ev_cluster.collect_or_skip), (ev_st.SOURCE, ev_st.collect)]
 FREQ_MIN.update({ev_fetch.SOURCE: 60, ev_rss.SOURCE: 30, ev_extract.SOURCE: 30, ev_cluster.SOURCE_EVENTS: 30,
-                 ev_cluster.SOURCE_COVERAGE: 30})
+                 ev_cluster.SOURCE_COVERAGE: 30, ev_st.SOURCE: 30})
 NOT_BACKFILL = "AND raw_json NOT LIKE '%\"backfill\": true%'"
 
 
@@ -96,7 +98,27 @@ def indicators(con) -> dict:
     out["coverage"] = None if not c else {
         "observed_at": c[0]["observed_at"], "outlets_24h": c[0]["value"],
         "relevant_articles_24h": c[0].get("relevant_articles_24h"), "unclassified_24h": c[0].get("unclassified_24h")}
+    a, s = latest(aircraft.SOURCE), latest(ev_st.SOURCE)
+    out["aircraft"] = None if not a else {k: a[0].get(k) for k in (
+        "observed_at", "value", "runs_24h", "total", "tankers", "airlift", "eastbound", "bombers", "awacs", "recon")}
+    fresh = s and parse_iso(now_iso()) - parse_iso(s[0]["observed_at"]) <= timedelta(hours=CURRENT_MAX_AGE_H)
+    out["statements"] = None if not fresh else {k: s[0].get(k) for k in (
+        "observed_at", "value", "sides", "speakers", "n", "recent", "feeds")}
     return out
+
+
+def _model(con, combined):
+    """The model must never take the page down with it."""
+    try:
+        m = model.run(con, combined["p_7d"] if combined else None)
+        if "p_model" in m:
+            con.execute("UPDATE forecasts SET p_model=?, adjustments_json=? WHERE ts=?",
+                        (m["p_model"], json.dumps(m, ensure_ascii=False), combined["observed_at"]))
+            con.commit()
+        return m
+    except Exception as e:
+        traceback.print_exc()
+        return {"error": f"{type(e).__name__}: {e}"}
 
 
 def export(con) -> dict:
@@ -129,12 +151,15 @@ def export(con) -> dict:
                         "last_ok": last_ok, "last_data": last_data, "stale": stale,
                         "error": raw.get("error") if last and not last["ok"] else None, "note": raw.get("note")})
 
+    current = {"combined": _latest_live(con, mk.SOURCE_COMBINED), "il": _latest_live(con, mk.SOURCE_IL),
+               "us": _latest_live(con, mk.SOURCE_US)}
+    current["us_range"] = None if current["us"] else _latest_live(con, mk.SOURCE_US_RANGE)
     out = {
         "generated_at": now,
         "horizon_days": mk.HORIZON_DAYS,
         "series_def": {"il": mk.IL, "us": mk.US},
-        "current": {"combined": _latest_live(con, mk.SOURCE_COMBINED),
-                    "il": _latest_live(con, mk.SOURCE_IL), "us": _latest_live(con, mk.SOURCE_US)},
+        "current": current,
+        "model": _model(con, current["combined"]),
         "series": series,
         "switches": switches,
         "sources": sources,

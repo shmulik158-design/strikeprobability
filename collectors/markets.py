@@ -61,6 +61,7 @@ SOURCE_IL = "polymarket_il"
 SOURCE_US = "polymarket_us"
 SOURCE_KALSHI = "kalshi"
 SOURCE_COMBINED = "combined"
+SOURCE_US_RANGE = "us_range"      # rough range, only while no US market is usable
 
 _session = requests.Session()
 _session.headers["User-Agent"] = "iran-strike-tracker/0.1"
@@ -246,6 +247,55 @@ def collect_us(con):
     _run_values["us"] = est["p_7d"]
 
 
+PROXY_PATTERN = r"Will Iran target (a Gulf State|Kuwait) by"
+PROXY_MAX_AGE_H = 72
+
+
+def collect_us_range(con):
+    """While no US market is usable: a range from indirect readings, never mixed into the market series.
+      paused   last price of a US market whose trading is suspended (average rate over a long window: leans low)
+      gulf     "Will Iran target a Gulf state / Kuwait": a likely reaction to a US strike, though not only to that
+      last     the last clean US market value"""
+    if "us" in _run_values:
+        return
+    fetched = now_iso()
+    now = parse_iso(fetched)
+    oldest = now - timedelta(hours=PROXY_MAX_AGE_H)
+    items = []
+
+    def add(kind, m, p_window):
+        days = (_end(m) - now).total_seconds() / 86400
+        items.append({"kind": kind, "p_7d": round(il_prob(1 - p_window, days)[1], 4), "question": m["question"],
+                      "url": market_url(m), "volume_24h": m.get("volume24hr")})
+
+    paused = [m for m in series_markets(US) if not m.get("closed") and not _is_open(m) and not _in_resolution(m)
+              and _end(m) >= now + timedelta(days=MIN_HORIZON_DAYS) and _yes(m) > 0.02
+              and m.get("updatedAt") and parse_iso(m["updatedAt"]) >= oldest]
+    if paused:
+        m = min(paused, key=_end)
+        add("paused", m, 1 - _yes(m))
+    gulf = {}
+    for m in series_markets({"search_query": "Will Iran target", "pattern": PROXY_PATTERN}):
+        if _is_open(m) and not _in_resolution(m) and _end(m) >= now + timedelta(days=MIN_HORIZON_DAYS):
+            key = re.match(PROXY_PATTERN, m["question"], re.I).group(1)
+            if key not in gulf or _end(m) < _end(gulf[key]):
+                gulf[key] = m
+    for m in gulf.values():
+        add("gulf", m, _yes(m))
+    row = con.execute("SELECT observed_at, value FROM observations WHERE source=? AND ok=1 AND value IS NOT NULL"
+                      " AND observed_at>=? ORDER BY observed_at DESC LIMIT 1", (SOURCE_US, to_iso(oldest))).fetchone()
+    if row:
+        items.append({"kind": "last", "p_7d": round(row["value"], 4), "observed_at": row["observed_at"]})
+    if len(items) < 2:
+        raise RuntimeError("fewer than two indirect readings; no range written")
+    lo, hi = min(x["p_7d"] for x in items), max(x["p_7d"] for x in items)
+    il = _run_values.get("il")
+    raw = {"low": lo, "high": hi, "items": items,
+           "combined_low": round(combine(il, lo), 4) if il is not None else None,
+           "combined_high": round(combine(il, hi), 4) if il is not None else None}
+    write_obs(con, SOURCE_US_RANGE, (lo + hi) / 2, raw, ok=True, observed_at=fetched, fetched_at=fetched)
+
+
 def write_forecast(con):
     """After both collectors: store the combined market probability (Phase 0: model = market)."""
     p = combine(_run_values.get("il"), _run_values.get("us"))
@@ -338,7 +388,8 @@ def backfill(con, days: int = BACKFILL_DAYS) -> dict:
     return counts
 
 
-COLLECTORS = [(SOURCE_IL, collect_il), (SOURCE_US, collect_us), (SOURCE_COMBINED, write_forecast),
+COLLECTORS = [(SOURCE_IL, collect_il), (SOURCE_US, collect_us), (SOURCE_US_RANGE, collect_us_range),
+              (SOURCE_COMBINED, write_forecast),
               (SOURCE_KALSHI, collect_kalshi)]
 
 
