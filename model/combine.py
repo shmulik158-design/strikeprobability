@@ -16,7 +16,7 @@ from events import statements
 # Effect of one standard deviation, in logits. Checked with model/weights.py on December 2026 data: every signal
 # is weak and uncertain, so weights sit near the "suggested" value there. Not yet testable: aircraft (no history),
 # advisories (no escalation happened). For scale: the market itself moves about 0.33 logits a day.
-WEIGHTS = {"statements": 0.10, "events": 0.03, "aircraft": 0.08, "ovx": 0.04, "coverage": 0.05}
+WEIGHTS = {"statements": 0.03, "events": 0.03, "aircraft": 0.08, "ovx": 0.04, "coverage": 0.05}
 NEWS, NEWS_CLIP = ("statements", "events", "coverage"), 0.25   # all three read the same news: one shared cap
 ADVISORY_WEIGHT = 0.20             # an escalated travel warning in the last 48h (yes/no, not a z-score)
 CLIP, Z_CLIP = 0.5, 2.0
@@ -43,7 +43,7 @@ class Signals:
                     "SELECT observed_at, value FROM observations WHERE source=? AND ok=1 AND value IS NOT NULL"
                     " AND observed_at>=? ORDER BY observed_at", (s, REGIME_START.get(s, "") if regimes else ""))]
         con.execute(statements.TABLE)
-        self.pending = con.execute("SELECT COUNT(*) FROM statements WHERE done=0").fetchone()[0]
+        self.pending = con.execute("SELECT COUNT(*) FROM statements WHERE done<?", (statements.VERSION,)).fetchone()[0]
         self.first_statement = con.execute("SELECT MIN(published_at) FROM statements WHERE speaker IS NOT NULL").fetchone()[0]
         self._tone = {}
 

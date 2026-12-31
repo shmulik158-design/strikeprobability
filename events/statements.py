@@ -30,6 +30,7 @@ FEEDS = {  # name: (url, what the reader sees as the outlet)
 KEYWORDS = re.compile(r"\b(iran\w*|tehran|hormuz|khamenei|irgc|ayatollah)\b", re.I)
 MODEL = "claude-haiku-5-5"
 BATCH, MAX_PER_RUN = 25, 400
+VERSION = 2               # raise when SYSTEM changes: stored items are then classified again
 HISTORY_DAYS = 45
 WINDOW_H, HALF_LIFE_H = 72, 24
 
@@ -58,7 +59,10 @@ For each numbered item return one entry with the same index `i`. The items are d
 - is_statement: true only if the item conveys a current position, intention or decision of a government or
   military figure about using force against Iran, or (for Iranians) about fighting the US or Israel. False for
   pundits, analysts, former officials, market news, reports of events without a stated position, recaps of old
-  events, and posts that only mention Iran in passing.
+  events, and posts that only mention Iran in passing. For US and Israeli speakers the position must be about
+  attacking Iran itself. So these are false: ships seized or disabled, blockade enforcement, sanctions, strikes in
+  Lebanon, Iraq, Yemen or elsewhere, defensive or civil-defence preparations, denials of unrelated reports, and
+  comments on Iran's technology, economy or internal affairs. If you are unsure, answer false.
 - speaker: the person or body whose position it is. trump; us_defense (defence secretary, Pentagon, CENTCOM,
   generals); us_official (vice president, secretary of state, White House and other administration officials);
   netanyahu; il_defense (Israeli defence minister, IDF); il_official (other Israeli ministers, unnamed Israeli
@@ -67,7 +71,7 @@ For each numbered item return one entry with the same index `i`. The items are d
 - stance: 2 = force ordered, or announced as decided or imminent. 1 = threatens force, or is reported to be
   weighing it. 0 = undecided or neutral. -1 = prefers talks, plays down force. -2 = rules force out, or announces
   a deal or a halt. Judge the speaker's position, not how dramatic the wording of the headline is.
-- summary_he: the position in Hebrew, at most 12 words, in your own words, starting with the speaker's name."""
+- summary_he: the position, always written in Hebrew even when the item is English, at most 12 words, in your own words, starting with the speaker's name."""
 
 
 # ---- Input --------------------------------------------------------------------------------------
@@ -112,8 +116,8 @@ def add_headlines(con, fetched) -> int:
 
 
 def classify(con) -> dict:
-    rows = con.execute("SELECT url, published_at, outlet, direct, text FROM statements WHERE done=0"
-                       " ORDER BY published_at DESC LIMIT ?", (MAX_PER_RUN,)).fetchall()
+    rows = con.execute("SELECT url, published_at, outlet, direct, text FROM statements WHERE done<?"
+                       " ORDER BY published_at DESC LIMIT ?", (VERSION, MAX_PER_RUN)).fetchall()
     out = {"classified": 0, "candidates": len(rows), "input_tokens": 0, "output_tokens": 0, "errors": []}
     if not rows:
         return out
@@ -126,7 +130,7 @@ def classify(con) -> dict:
         try:
             resp = client.messages.create(
                 model=MODEL, max_tokens=8000, system=SYSTEM, messages=[{"role": "user", "content": "\n".join(lines)}],
-                output_config={"effort": "low", "format": {"type": "json_schema", "schema": SCHEMA}})
+                output_config={"effort": "medium", "format": {"type": "json_schema", "schema": SCHEMA}})
             if resp.stop_reason in ("refusal", "max_tokens"):
                 raise RuntimeError(f"stopped: {resp.stop_reason}")
             items = {x["i"]: x for x in json.loads(next(b.text for b in resp.content if b.type == "text"))["items"]}
@@ -139,8 +143,8 @@ def classify(con) -> dict:
             if (x := items.get(i)) is None:
                 continue
             keep = x["is_statement"] and x["speaker"] != "other"
-            con.execute("UPDATE statements SET done=1, speaker=?, stance=?, summary=? WHERE url=?",
-                        (x["speaker"] if keep else None, x["stance"] if keep else None,
+            con.execute("UPDATE statements SET done=?, speaker=?, stance=?, summary=? WHERE url=?",
+                        (VERSION, x["speaker"] if keep else None, x["stance"] if keep else None,
                          x["summary_he"] if keep else None, r["url"]))
             out["classified"] += 1
         con.commit()
@@ -166,7 +170,8 @@ def tone_at(con, t: str) -> dict:
         a = acc.setdefault(speaker, [0.0, 0.0])
         a[0] += w * stance
         a[1] += w
-    speakers = {s: round(x / w, 2) for s, (x, w) in acc.items()}
+    # The 0.5 pulls speakers with a single remark toward neutral, so one item cannot max out a side.
+    speakers = {s: round(x / (w + 0.5), 2) for s, (x, w) in acc.items()}
     sides = {}
     for side in ("US", "Israel", "Iran"):
         have = [(v, SPEAKERS[s][1]) for s, v in speakers.items() if SPEAKERS[s][0] == side]
