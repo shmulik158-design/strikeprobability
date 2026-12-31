@@ -95,7 +95,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TITLE: "Meter outage"
         run: |
-          n=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --author "app/github-actions" --json number,title --jq "[.[]|select(.title==\"$TITLE\")][0].number // empty")
+          n=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" --jq "[.[]|select(.title==\"$TITLE\")|.number]|min // empty") || exit 1
           if [ -s data/problems.txt ]; then
             cat data/problems.txt
             [ -n "$n" ] || gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --assignee "$GITHUB_REPOSITORY_OWNER" --body-file data/problems.txt
